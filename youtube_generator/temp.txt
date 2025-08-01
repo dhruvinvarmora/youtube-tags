@@ -1,0 +1,397 @@
+import asyncio
+import json
+import re
+from typing import Dict, List
+import aiohttp
+import google.generativeai as genai
+from django.conf import settings
+from pytrends.request import TrendReq
+
+class YouTubeContentGenerator:
+    def __init__(self):
+        # Configure the generative AI model
+        genai.configure(api_key=settings.GEMINI_API_KEY)
+        self.model = genai.GenerativeModel('models/gemini-1.5-pro-latest')
+        self.youtube_api_key = settings.YOUTUBE_API_KEY
+        self.pytrends = TrendReq(hl='en-US', tz=360)
+
+    async def generate_youtube_content(self, keyword: str) -> Dict[str, str]:
+        """Generate YouTube content based on real-time trend data."""
+        try:
+            # Asynchronously fetch data from various sources
+            trending_videos, related_queries, search_suggestions = await asyncio.gather(
+                self._get_youtube_trending_videos(),
+                self._get_google_related_queries(keyword),
+                self._get_search_suggestions(keyword)
+            )
+
+            # Generate content using the fetched data
+            title = await self._generate_title(keyword, trending_videos)
+            description = await self._generate_description(keyword, trending_videos, related_queries)
+            tags = self._generate_tags(keyword, related_queries, search_suggestions)
+
+            return {
+                'title': title,
+                'description': description,
+                'tags': ", ".join(tags)
+            }
+        except Exception as e:
+            # Fallback to default content generation if any API fails
+            return self._get_fallback_content(keyword)
+
+    async def _get_youtube_trending_videos(self) -> List[Dict]:
+        """Fetch trending videos from YouTube."""
+        url = f"https://www.googleapis.com/youtube/v3/videos?part=snippet,statistics&chart=mostPopular®ionCode=US&maxResults=10&key={self.youtube_api_key}"
+        async with aiohttp.ClientSession() as session:
+            async with session.get(url) as response:
+                if response.status == 200:
+                    data = await response.json()
+                    return [
+                        {
+                            "title": item["snippet"]["title"],
+                            "description": item["snippet"]["description"],
+                            "tags": item["snippet"].get("tags", [])
+                        }
+                        for item in data.get("items", [])
+                    ]
+        return []
+
+    async def _get_google_related_queries(self, keyword: str) -> List[str]:
+        """Fetch related queries from Google Trends."""
+        loop = asyncio.get_event_loop()
+        await loop.run_in_executor(None, self.pytrends.build_payload, [keyword], cat=0, timeframe='today 1-m')
+        related_queries_data = await loop.run_in_executor(None, self.pytrends.related_queries)
+        
+        top_queries = related_queries_data.get(keyword, {}).get('top')
+        if top_queries is not None:
+            return top_queries['query'].tolist()
+        return []
+
+    async def _get_search_suggestions(self, keyword: str) -> List[str]:
+        """Fetch search suggestions from Google."""
+        url = f"http://suggestqueries.google.com/complete/search?client=firefox&q={keyword}"
+        async with aiohttp.ClientSession() as session:
+            async with session.get(url) as response:
+                if response.status == 200:
+                    data = await response.json()
+                    return data[1]
+        return []
+
+    async def _generate_title(self, keyword: str, trending_videos: List[Dict]) -> str:
+        """Generate a compelling YouTube title."""
+        trending_titles = [video["title"] for video in trending_videos]
+        prompt = f"""
+        Analyze the following trending YouTube titles:
+        {json.dumps(trending_titles, indent=2)}
+
+        Now, create a highly engaging and SEO-optimized YouTube title for a video about '{keyword}'.
+        The title should be under 70 characters and incorporate patterns from the trending titles.
+        """
+        response = await self._get_ai_response(prompt)
+        return response if response else f"{keyword}: The Ultimate Guide"
+
+    async def _generate_description(self, keyword: str, trending_videos: List[Dict], related_queries: List[str]) -> str:
+        """Generate a detailed YouTube description."""
+        trending_descriptions = [video["description"] for video in trending_videos]
+        prompt = f"""
+        Based on the following trending video descriptions and related Google queries, create a YouTube description for a video about '{keyword}'.
+
+        Trending Descriptions:
+        {json.dumps(trending_descriptions[:3], indent=2)}
+
+        Related Google Queries:
+        {", ".join(related_queries)}
+
+        The description should:
+        1. Start with a captivating hook that includes '{keyword}'.
+        2. Provide a summary of the video content.
+        3. Include a section with timestamps.
+        4. Add a call-to-action (e.g., subscribe, comment).
+        5. Include 3-5 relevant hashtags based on the related queries.
+        """
+        return await self._get_ai_response(prompt) or self._get_fallback_description(keyword)
+
+    def _generate_tags(self, keyword: str, related_queries: List[str], search_suggestions: List[str]) -> List[str]:
+        """Generate a list of relevant YouTube tags."""
+        tags = {keyword}
+        tags.update(phrase.lower() for phrase in related_queries)
+        tags.update(phrase.lower() for phrase in search_suggestions)
+        
+        # Add variations of the keyword
+        tags.add(keyword.replace(" ", ""))
+        
+        return list(tags)[:50] # YouTube allows up to 500 characters for tags
+
+    async def _get_ai_response(self, prompt: str) -> str:
+        """Get a response from the generative AI model."""
+        try:
+            response = await self.model.generate_content_async(prompt)
+            return response.text.strip()
+        except Exception:
+            return ""
+
+    def _get_fallback_content(self, keyword: str) -> Dict[str, str]:
+        """Provide fallback content if APIs fail."""
+        return {
+            'title': f"Everything You Need to Know About {keyword}",
+            'description': self._get_fallback_description(keyword),
+            'tags': f"{keyword}, {keyword} tutorial, how to {keyword}"
+        }
+
+    def _get_fallback_description(self, keyword: str) -> str:
+        """Provide a fallback description."""
+        return f"""
+        In this video, we explore the world of {keyword}.
+
+         timestamps:
+        0:00 - Introduction to {keyword}
+        2:30 - Key Techniques
+        5:45 - Advanced Tips
+
+        Follow us for more content!
+
+        #{keyword.replace(' ', '')} #Tutorial #{keyword}Tips
+        """
+
+
+=======================================================================================================================================================================
+from django.conf import settings
+import google.generativeai as genai
+from typing import Dict, List, Tuple
+import requests
+import json
+import re
+from datetime import datetime, timedelta
+
+class YouTubeContentGenerator:
+    def __init__(self):
+        genai.configure(api_key=settings.GEMINI_API_KEY)
+        self.model = genai.GenerativeModel('models/gemini-1.5-pro-latest')
+        self.youtube_api_key = settings.YOUTUBE_API_KEY
+    
+    def generate_youtube_content(self, keyword: str) -> Dict[str, str]:
+        """Generate content using real search data"""
+        try:
+            # Get real data from APIs
+            google_trends = self._get_google_trends(keyword)
+            youtube_trends = self._get_youtube_trends(keyword)
+            search_suggestions = self._get_search_suggestions(keyword)
+            
+            # Generate content based on real trends
+            title = self._generate_title(keyword, google_trends, youtube_trends)
+            description = self._generate_description(keyword, youtube_trends, search_suggestions)
+            tags = self._generate_tags(keyword, google_trends, youtube_trends)
+            
+            return {
+                'title': title,
+                'description': description,
+                'tags': tags
+            }
+        except Exception as e:
+            return self._get_fallback_content(keyword)
+
+    def _get_google_trends(self, keyword: str) -> Dict:
+        """Get real Google Trends data"""
+        url = f"https://www.googleapis.com/youtube/v3/search?part=snippet&q={keyword}&type=video&key={self.youtube_api_key}&maxResults=5"
+        response = requests.get(url)
+        data = response.json()
+        
+        # Extract relevant information
+        items = data.get('items', [])
+        videos = []
+        for item in items:
+            video_id = item['id']['videoId']
+            title = item['snippet']['title']
+            channel = item['snippet']['channelTitle']
+            published = item['snippet']['publishedAt']
+            
+            # Get video details
+            stats_url = f"https://www.googleapis.com/youtube/v3/videos?part=statistics&id={video_id}&key={self.youtube_api_key}"
+            stats_response = requests.get(stats_url)
+            stats_data = stats_response.json()
+            stats = stats_data['items'][0]['statistics']
+            
+            videos.append({
+                'title': title,
+                'channel': channel,
+                'published': published,
+                'views': stats.get('viewCount', '0'),
+                'likes': stats.get('likeCount', '0'),
+                'comments': stats.get('commentCount', '0')
+            })
+        
+        return {'videos': videos}
+
+    def _get_youtube_trends(self, keyword: str) -> Dict:
+        """Get real YouTube search data"""
+        url = f"https://www.googleapis.com/youtube/v3/search?part=snippet&q={keyword}&type=video&key={self.youtube_api_key}&maxResults=5"
+        response = requests.get(url)
+        data = response.json()
+        
+        # Extract relevant information
+        items = data.get('items', [])
+        videos = []
+        for item in items:
+            video_id = item['id']['videoId']
+            title = item['snippet']['title']
+            description = item['snippet']['description']
+            
+            videos.append({
+                'id': video_id,
+                'title': title,
+                'description': description
+            })
+        
+        return {'videos': videos}
+
+    def _get_search_suggestions(self, keyword: str) -> List[str]:
+        """Get real Google search suggestions"""
+        url = f"http://suggestqueries.google.com/complete/search?output=firefox&q={keyword}"
+        response = requests.get(url)
+        suggestions = json.loads(response.text)[1]
+        return suggestions
+
+    def _generate_title(self, keyword: str, google_trends: Dict, youtube_trends: Dict) -> str:
+        """Create title based on real trends"""
+        # Analyze top-performing titles
+        top_titles = [v['title'] for v in google_trends.get('videos', [])[:3]]
+        
+        prompt = f"""Create a YouTube title for '{keyword}' using these real top-performing titles:
+        {json.dumps(top_titles, indent=2)}
+        
+        Make it:
+        - Under 60 characters
+        - Include main keyword
+        - Match trending patterns
+        - Optimized for CTR"""
+        
+        response = self._get_ai_response(prompt)
+        return response.strip() if response else f"{keyword} - Trending Techniques"
+
+    def _generate_description(self, keyword: str, youtube_trends: Dict, suggestions: List) -> str:
+        """Create description based on real content"""
+        # Analyze top descriptions
+        top_descriptions = [v['description'] for v in youtube_trends.get('videos', [])[:3]]
+        
+        prompt = f"""Create YouTube description for '{keyword}' video including:
+        1. Engaging intro with keyword: {keyword}
+        2. Real timestamps based on actual ASMR glass cutting techniques
+        3. Equipment used in top videos
+        4. Call-to-action
+        5. 10 hashtags from trending topics
+        
+        Use these real suggestions: {", ".join(suggestions[:5])}
+        And these top video descriptions as reference: {json.dumps(top_descriptions, indent=2)}"""
+        
+        return self._get_ai_response(prompt) or self._get_fallback_description(keyword)
+
+    def _generate_tags(self, keyword: str, google_trends: Dict, youtube_trends: Dict) -> str:
+        """Generate tags from real search data"""
+        tags = set()
+        
+        # Add keyword variations
+        tags.add(keyword)
+        tags.add(keyword.replace(" ", ""))
+        
+        # Add suggestions from Google
+        tags.update(self._get_search_suggestions(keyword)[:5])
+        
+        # Extract tags from top video titles
+        for video in google_trends.get('videos', [])[:3]:
+            title = video['title']
+            # Extract potential tags from title
+            for word in re.findall(r'\b\w+\b', title):
+                if word.lower() != keyword.replace(" ", "") and len(word) > 3:
+                    tags.add(word)
+        
+        return ", ".join(list(tags)[:30])
+
+    def _get_ai_response(self, prompt: str) -> str:
+        """Get response from AI with error handling"""
+        try:
+            response = self.model.generate_content(prompt)
+            return response.text
+        except Exception:
+            return ""
+
+    def _get_fallback_content(self, keyword: str) -> Dict:
+        """Fallback content when API fails"""
+        return {
+            'title': f"{keyword} - Professional Techniques",
+            'description': f"""In this {keyword} tutorial, we cover essential techniques:
+
+            ⏱️ Timestamps:
+            0:00 - Introduction to tools
+            2:15 - Basic glass cutting sounds
+            5:30 - Advanced shattering techniques
+            8:45 - Safety precautions
+
+            🔧 Tools Used:
+            - Diamond glass cutter
+            - Safety goggles
+            - Sound recording equipment
+
+            👍 Like and subscribe for more ASMR content!
+
+            #{keyword.replace(' ', '')} #ASMR #Satisfying""",
+                        'tags': f"{keyword}, {keyword.replace(' ', '')} tutorial, ASMR sounds"
+                    }
+    
+    def _get_fallback_description(self, keyword: str) -> str:
+        """Fallback description if API fails"""
+        return f"""
+        Welcome to our {keyword} tutorial! In this video, we cover everything you need to know.
+
+        Timestamps:
+        0:00 - Introduction
+        2:00 - Getting Started
+        5:00 - Advanced Techniques
+
+        Resources: [Add your resources here]
+
+        Like and subscribe for more content!
+
+        #{keyword} #Tutorial #HowTo
+        """
+
+====================================================================================================================================================================================                
+class HomeView(View):
+    template_name = 'youtube_generator/home.html'
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.content_generator = YouTubeContentGenerator()
+
+    # Make the GET handler async to match the POST handler
+    async def get(self, request, *args, **kwargs):
+        return render(request, self.template_name)
+
+    async def post(self, request, *args, **kwargs):
+        keyword = request.POST.get('keyword', '').strip()
+        context = {}
+
+        if keyword:
+            print('keyword: ', keyword)
+            try:
+                content_data = await self.content_generator.generate_youtube_content(keyword)
+                print('content_data: ', content_data)
+                context = {
+                    'keyword': keyword,
+                    'title': content_data.get('title'),
+                    'description': content_data.get('description'),
+                    'tags': content_data.get('tags'),
+                    'generated': True
+                }
+            except Exception as e:
+                print(f"An error occurred: {str(e)}")
+                context = {
+                    'error': "An error occurred while generating content. Please try again.",
+                    'generated': False
+                }
+        else:
+            context = {
+                'error': "Please enter a keyword",
+                'generated': False
+            }
+
+        return render(request, self.template_name, context)
